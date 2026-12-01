@@ -18,13 +18,17 @@ def read_dxf(path):
     loops, i = [], 0
     while i < len(t):
         if t[i] == "POLYLINE":
-            layer, pts = t[i + 2], []
+            layer, closed, pts = t[i + 2], t[i + 6] == "1", []
             i += 1
             while t[i] != "SEQEND":
                 if t[i] == "VERTEX":
                     j = t.index("10", i)
                     pts.append((float(t[j + 1]), float(t[j + 3])))
                 i += 1
+            if not closed:                    # open path (a shared edge): kept as drawn
+                loops.append((layer, pts))
+                i += 1
+                continue
             if len(pts) > 1 and abs(pts[0][0] - pts[-1][0]) < 1e-6 and abs(pts[0][1] - pts[-1][1]) < 1e-6:
                 pts = pts[:-1]
             loops.append((layer, _simplify(pts)))
@@ -50,12 +54,13 @@ def bbox(loops):
     return min(xs), min(ys), max(xs), max(ys)
 
 
-def shape_xml(pts, cut_index, dx, dy):
+def shape_xml(pts, cut_index, dx, dy, closed=True):
     v = "".join(f"V{x + dx:.4f} {y + dy:.4f}c0x1c1x1" for x, y in pts)
+    prims = "LineClosed" if closed else "".join(f"L{k} {k + 1}" for k in range(len(pts) - 1))
     return (f'    <Shape Type="Path" CutIndex="{cut_index}">\n'
             f'        <XForm>1 0 0 1 0 0</XForm>\n'
             f'        <VertList>{v}</VertList>\n'
-            f'        <PrimList>LineClosed</PrimList>\n'
+            f'        <PrimList>{prims}</PrimList>\n'
             f'    </Shape>\n')
 
 
@@ -71,23 +76,25 @@ def cut_xml(index, name, power, speed, priority, kind="Cut"):
 def project(path, parts, note):
     """parts: list of (loops, dx, dy). Layer 0 = inner cuts (pockets, holes) first, layer 1 = outlines,
     layer 2 = ENGRAVE loops as a fill (done before any cutting)."""
-    shapes, engrave = [], False
+    shapes, engrave, shared = [], False, False
     for loops, dx, dy in parts:
         x0, y0, x1, y1 = bbox(loops)
         area = (x1 - x0) * (y1 - y0)
         for _, pts in loops:
             bx = bbox([("", pts)])
             outer = (bx[2] - bx[0]) * (bx[3] - bx[1]) > 0.9 * area
-            idx = 2 if _ == "ENGRAVE" else (1 if outer else 0)
+            idx = {"ENGRAVE": 2, "OUTLINE": 1, "SHARED": 3}.get(_, 1 if outer else 0)
             engrave |= idx == 2
-            shapes.append(shape_xml(pts, idx, dx - x0, dy - y0))
+            shared |= idx == 3
+            shapes.append(shape_xml(pts, idx, dx - x0, dy - y0, idx != 3))
     xml = ('<?xml version="1.0" encoding="UTF-8"?>\n'
            '<LightBurnProject AppVersion="1.7.01" DeviceName="No Machine" FormatVersion="1" MaterialHeight="0" MirrorX="False" MirrorY="False">\n'
            '    <UIPrefs>\n        <Optimize_ByLayer Value="1"/>\n        <Optimize_InnerToOuter Value="1"/>\n'
            '        <Optimize_ReduceTravel Value="1"/>\n    </UIPrefs>\n'
            + (cut_xml(2, "Engrave labels (fill) - SET POWER/SPEED", 15, 200, 0, "Scan") if engrave else "")
            + cut_xml(0, "Inner cuts (pockets, holes) - SET POWER/SPEED", 20, 10, 1 if engrave else 0)
-           + cut_xml(1, "Outlines - SET POWER/SPEED", 20, 10, 2 if engrave else 1)
+           + (cut_xml(3, "Shared edges (one cut for two strips) - SET POWER/SPEED", 20, 10, 2 if engrave else 1) if shared else "")
+           + cut_xml(1, "Outlines - SET POWER/SPEED", 20, 10, int(engrave) + int(shared) + 1)
            + "".join(shapes)
            + f'    <Notes ShowOnLoad="1" Notes="{note}"/>\n</LightBurnProject>\n')
     open(path, "w").write(xml)
@@ -167,10 +174,28 @@ def rows(rows=(3, 2), n_gauges=2):
                    "Set power and speed for your laser on all three layers.")
 
 
+def nested(rows=(10, 9)):
+    """Nested wall rails from v03.export_rails_nested: each row's +5V and GND strips share one long cut."""
+    name = "+".join(str(n) for n in rows)
+    loops = read_dxf(os.path.join(LASER, f"Rails_nested_{name}_1.8mm.dxf"))
+    parts = stack([loops])
+    L = bbox(loops)[2] - bbox(loops)[0]
+    desc = ", ".join(f"row {r}: {n} nodes" for r, n in enumerate(rows, 1))
+    return project(os.path.join(LASER, f"HexNode_v03_rails_nested_{name}_1.8mm.lbrn2"), parts,
+                   f"HexNode v03 wall rails ({desc}), 1.8 mm acrylic, nested: each row is a +5V strip (14 mm, top) and a GND strip "
+                   f"(20 mm, bottom) sharing one straight cut. All four strips are {L:.0f} mm long and identical per polarity, so any "
+                   "pair fits either row; even-row nodes simply sit 38 mm along. Magnet pockets 9.75 x 9.75 mm and 3 mm wire holes at each end "
+                   "are drawn at final size: turn on kerf offset for the inner-cuts and outline layers (closed shapes). The shared-edge layer "
+                   "is an open line, so it takes no kerf offset. Layer order: engrave labels, inner cuts, shared edges, outlines. "
+                   "Set power and speed for your laser on every layer.")
+
+
 if __name__ == "__main__":
     import sys
     if "--proto" in sys.argv:
         print(proto())
+    elif "--nested" in sys.argv:
+        print(nested())
     elif "--rows" in sys.argv:
         print(rows())
     else:

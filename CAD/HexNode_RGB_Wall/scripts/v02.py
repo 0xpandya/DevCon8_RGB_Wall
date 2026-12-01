@@ -680,7 +680,7 @@ def _dxf(path, loops, layers=None):
     """Minimal R12 DXF: closed polylines. loops: list of (layer, [(x, y), ...])."""
     out = ["0", "SECTION", "2", "ENTITIES"]
     for layer, pts in loops:
-        out += ["0", "POLYLINE", "8", layer, "66", "1", "70", "1"]
+        out += ["0", "POLYLINE", "8", layer, "66", "1", "70", "0" if layer == "SHARED" else "1"]
         for x, y in pts:
             out += ["0", "VERTEX", "8", layer, "10", f"{x:.4f}", "20", f"{y:.4f}", "30", "0"]
         out += ["0", "SEQEND"]

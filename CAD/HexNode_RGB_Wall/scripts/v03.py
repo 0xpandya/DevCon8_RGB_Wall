@@ -36,7 +36,7 @@ V03_INPUTS = [
     ("TapeT", "0.1", "Copper tape thickness"),
     ("MagS", "10", "Magnet side (square)"),
     ("MagT", "2", "Magnet thickness"),
-    ("AcrMagHole", "9.75", "Magnet pocket in the acrylic strip, as drawn: 10.0 drawn cut to 10.25, so 9.75 cuts to ~10.0 for a tight fit on 10 mm magnets"),
+    ("AcrMagHole", "9.75", "Magnet pocket in the acrylic strip: 9.75 is a tight fit on 10 mm magnets with the laser kerf calibrated (Nov 2026)"),
     ("ProtoX0", "-46", "Prototype strip: start, x from the node centre (room for the engraved label)"),
     ("ProtoX1", "57", "Prototype strip: end, x from the node centre"),
     ("ProtoHoleX", "50", "Prototype strip: 3 mm terminal hole, x (on the tape centre line)"),
@@ -385,22 +385,22 @@ def row_label(p, which, xc):
     return wires
 
 
-def row_strip(p, which, row, n, rows=None):
+def row_strip(p, which, row, n, rows=None, hole_d=ROW_HOLE_D):
     """Rail strip for row `row` with n nodes, in wall x: magnet pockets every MagPitch between the end
-    holes, full key tabs, a 3.2 mm terminal hole on the tape centre line at each end, and the polarity
+    holes, full key tabs, a terminal hole (hole_d) on the tape centre line at each end, and the polarity
     engraved beyond each hole. Returns (solid z 0..RailT with centre line y = 0, label wires)."""
     xl, hl, hr, xr = row_ends(p, row, n, rows)
     w = p["PlusW"] if which == "plus" else p["GndW"]
     out = 1 if which == "plus" else -1
     s = _box(xl, xr, -w / 2, w / 2, 0, p["RailT"]).fuse(_rail_tabs(p, xl, xr, out * w / 2, out, 0, p["RailT"], True))
     h, m = p["AcrMagHole"] / 2, p["MagPitch"]
-    keep = ROW_HOLE_D / 2 + 2.0
+    keep = hole_d / 2 + 2.0
     for k in range(int(math.floor(xl / m)) - 1, int(math.ceil(xr / m)) + 1):
         xc = (k + 0.5) * m
         if hl + keep <= xc - h and xc + h <= hr - keep:
             s = s.cut(_box(xc - h, xc + h, -h, h, -1, 5))
     for x in (hl, hr):
-        s = s.cut(Part.makeCylinder(ROW_HOLE_D / 2, 10, V(x, 0, -1)))
+        s = s.cut(Part.makeCylinder(hole_d / 2, 10, V(x, 0, -1)))
     gap = ROW_LUG_R + 1.5 + ROW_LABEL_L / 2
     labels = row_label(p, which, hl - gap) + row_label(p, which, hr + gap)
     return s.removeSplitter(), labels
@@ -440,6 +440,46 @@ def export_rows(doc, outdir, rows=(3, 2)):
     g = rail_gauge(p, len(rows))
     paths.append(v02._dxf(os.path.join(ldir, f"Rows{len(rows)}_rail_gauge.dxf"), v02._loops(g, V(0, 0, 1), 1, xy)))
     return paths
+
+
+NEST_HOLE_D = 3.0     # nested rails: wire loop holes at each end
+
+
+def export_rails_nested(doc, outdir, rows=(10, 9), hole_d=NEST_HOLE_D):
+    """Laser DXF for a wall of len(rows) rows, nested: each row's +5V and GND strips are laid with their
+    straight (inner) edges touching, so that edge is ONE cut shared by both strips. Every strip is the
+    same length (they end where the longest row ends), so odd and even strips come out identical.
+    Layers: CUT (closed: magnet pockets, holes), OUTLINE (closed: the outer outline of each pair),
+    SHARED (open: the common edge), ENGRAVE (labels). Pairs are stacked up the sheet, 3 mm apart."""
+    p = params(doc)
+    ldir = os.path.join(outdir, "laser"); os.makedirs(ldir, exist_ok=True)
+    xy = lambda v: (round(v.x, 4), round(v.y, 4))
+    loops, y = [], 0.0
+    for r, n in enumerate(rows, 1):
+        gnd, gl = row_strip(p, "gnd", r, n, rows, hole_d)
+        plus, pl = row_strip(p, "plus", r, n, rows, hole_d)
+        yg = y + p["KeyP"] + p["GndW"] / 2                  # GND tabs point down, at the bottom of the pair
+        yp = yg + p["GndW"] / 2 + p["PlusW"] / 2            # +5V sits on top, sharing GND's top edge
+        gnd.translate(V(0, yg, 0)); plus.translate(V(0, yp, 0))
+        pair = gnd.fuse(plus).removeSplitter()
+        ws = pair.slice(V(0, 0, 1), p["RailT"] / 2)
+        outer = max(ws, key=lambda w: w.BoundBox.DiagonalLength)
+        for w in ws:
+            loops.append(("OUTLINE" if w.isSame(outer) else "CUT", [xy(v) for v in w.discretize(Deflection=0.01)]))
+        bb = pair.BoundBox
+        ys = yg + p["GndW"] / 2
+        loops.append(("SHARED", [(bb.XMin, ys), (bb.XMax, ys)]))
+        for w in gl:
+            w.translate(V(0, yg, 0))
+        for w in pl:
+            w.translate(V(0, yp, 0))
+        for w in gl + pl:
+            loops.append(("ENGRAVE", [xy(v) for v in w.discretize(Deflection=0.02)]))
+        y = bb.YMax + 3.0
+    name = "+".join(str(n) for n in rows)
+    path = os.path.join(ldir, f"Rails_nested_{name}_{p['RailT']}mm.dxf")
+    v02._dxf(path, loops)
+    return path, {"length": bb.XLength, "height": y - 3.0}
 
 
 def export_proto(doc, outdir):
